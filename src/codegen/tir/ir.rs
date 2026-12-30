@@ -1403,9 +1403,9 @@ impl TirBuilder {
         }
         return seen.into_values().collect();
     }
-    /// Surfaces `val` (a `toy_arr_swap` result — an array element evicted by an overwrite) as a
-    /// heap allocation in the current function so CTLA can reclaim it at compile time. Only call
-    /// for heap element types (str / struct / nested array); scalars own nothing.
+    /// Surfaces `val` (a struct field value evicted by an overwrite) as a heap allocation in the
+    /// current function so CTLA can reclaim it. Only call for heap field types (str / struct /
+    /// array); scalars own nothing.
     /// Update the `alloc_ins` type of the heap allocation produced by `val` in the current function.
     /// Used so a struct allocation carries its `StructInterface` type for CTLA-inserted field frees.
     pub fn set_heap_allocation_type(&mut self, val: ValueId, ty: TirType) {

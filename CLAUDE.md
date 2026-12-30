@@ -84,7 +84,7 @@ If a BORROWED VALUE is written to a BORROWED SLOT
 Self-write-back (`arr[w] = arr[r]`, incl. wrappers like `fuzz.write_arr(p1, fuzz.read_rand(p1))`)
   The element is already owned by `arr` via slot `r`, so CTLA statically routes the store to the
   `_borrowed` variant (source array == dest array), even for a parameter/returned `arr`. `w == r` is
-  not static, so the one wrong sub-case (borrowing a slot's sole owner) is fixed in `arr_swap_impl`:
+  not static, so the one wrong sub-case (borrowing a slot's sole owner) is fixed in `arr_write_impl`:
   on a self-same-slot write (`old == value`) it preserves the prior ownership. Per-slot, not a scan.
 
 If an OWNED VALUE is written to an OWNED SLOT

@@ -671,10 +671,7 @@ impl AliasAndEncapsulationTracker {
                     TIR::CallExternFunction(_, name, wp, _, _, _)
                         if matches!(
                             name.as_str(),
-                            "toy_write_to_arr"
-                                | "toy_write_to_arr_borrowed"
-                                | "toy_arr_swap"
-                                | "toy_arr_swap_borrowed"
+                            "toy_write_to_arr" | "toy_write_to_arr_borrowed"
                         ) && wp.len() >= 2
                             && returned_values.contains(&wp[0].val) =>
                     {
@@ -927,8 +924,6 @@ impl AliasAndEncapsulationTracker {
         let mut encapsulates_pairs_by_func: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         encapsulates_pairs_by_func.insert("toy_write_to_arr".to_string(), vec![(0, 1)]);
         encapsulates_pairs_by_func.insert("toy_write_to_arr_borrowed".to_string(), vec![(0, 1)]);
-        encapsulates_pairs_by_func.insert("toy_arr_swap".to_string(), vec![(0, 1)]);
-        encapsulates_pairs_by_func.insert("toy_arr_swap_borrowed".to_string(), vec![(0, 1)]);
         for cfg_f in cfg_functions.iter() {
             if !cfg_f.param_encapsulates_pairs.is_empty() {
                 encapsulates_pairs_by_func.insert((*cfg_f.func.name).clone(), cfg_f.param_encapsulates_pairs.clone());

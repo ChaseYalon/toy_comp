@@ -344,31 +344,17 @@ pub fn toy_malloc_arr(len: i64, ty: i64, degree: i64) -> ToyPtr {
 #[unsafe(no_mangle)]
 ///ty refers to the type of the array, so 4 for str[] not the type of the elements
 pub fn toy_write_to_arr(arr_in_ptr: ToyPtr, value: i64, idx: i64, ty: i64) {
-    let _ = arr_swap_impl(arr_in_ptr, value, idx, ty, true);
+    arr_write_impl(arr_in_ptr, value, idx, ty, true);
 }
 #[unsafe(no_mangle)]
 /// Like `toy_write_to_arr` but marks the slot as borrowed: the array references `value` but does not
 /// own it (some independent variable does), so the array will never free it.
 pub fn toy_write_to_arr_borrowed(arr_in_ptr: ToyPtr, value: i64, idx: i64, ty: i64) {
-    let _ = arr_swap_impl(arr_in_ptr, value, idx, ty, false);
-}
-#[unsafe(no_mangle)]
-/// Writes `value` into slot `idx` (marking the slot owned) and returns the previous occupant when the
-/// array owned it (0 otherwise — borrowed slot, empty/freshly-grown slot, or a self-write-back).
-/// Surfacing the evicted owned value lets CTLA free it at compile time instead of a runtime sweep.
-/// `ty` refers to the type of the array, so 4 for str[] not the element type.
-pub fn toy_arr_swap(arr_in_ptr: ToyPtr, value: i64, idx: i64, ty: i64) -> i64 {
-    arr_swap_impl(arr_in_ptr, value, idx, ty, true)
-}
-#[unsafe(no_mangle)]
-/// Like `toy_arr_swap` but marks the written slot borrowed: the incoming `value` is owned by an
-/// independent variable, so the array will not free it. The evicted occupant is still returned iff
-/// the array owned that previous value.
-pub fn toy_arr_swap_borrowed(arr_in_ptr: ToyPtr, value: i64, idx: i64, ty: i64) -> i64 {
-    arr_swap_impl(arr_in_ptr, value, idx, ty, false)
+    arr_write_impl(arr_in_ptr, value, idx, ty, false);
 }
 /// `new_owned` is the compiler-set ownership bit for the incoming `value` (true = array owns it).
-fn arr_swap_impl(arr_in_ptr: ToyPtr, value: i64, idx: i64, ty: i64, new_owned: bool) -> i64 {
+/// An evicted occupant the array owned is freed here, whatever the incoming value's ownership.
+fn arr_write_impl(arr_in_ptr: ToyPtr, value: i64, idx: i64, ty: i64, new_owned: bool) {
     _check_pointer(arr_in_ptr as *mut c_void);
     let arr_ptr = unsafe { &mut *(arr_in_ptr as *mut ToyArr) };
     let toy_ty = ToyType::try_from(arr_ptr.ty.clone()).unwrap();
@@ -408,17 +394,11 @@ fn arr_swap_impl(arr_in_ptr: ToyPtr, value: i64, idx: i64, ty: i64, new_owned: b
     // The evicted value is reclaimable only if the array owned it. A borrowed slot's value is owned
     // by an independent variable and must not be freed here.
     // Self-write-back: the evicted value is the value we just stored, so it is still live in the
-    // slot. Report 0 so the (null-safe) eviction free is a no-op.
+    // slot and must not be freed.
     if !old_owned || self_same_slot {
-        return 0;
+        return;
     }
-    // Borrowed write: the array gives up this slot, so no caller receives the evicted owned value to
-    // free. Reclaim it here, with the element-type-correct free, instead of leaking it.
-    if !new_owned {
-        free_owned_arr_element(degree, &elem_arr_ty, old);
-        return 0;
-    }
-    return old;
+    free_owned_arr_element(degree, &elem_arr_ty, old);
 }
 /// Frees an owned element evicted from an array, matching `toy_free_arr`'s per-element rules:
 /// nested-array elements (degree > 1) deep-free; scalar str/struct elements free their pointer.
@@ -435,21 +415,6 @@ fn free_owned_arr_element(degree: i64, arr_ty: &ToyType, val: i64) {
         if elem_type == ToyType::Str {
             toy_free(val as *mut c_void);
         }
-    }
-}
-/// Null-safe toy_free for swap-evicted scalars: a self-write-back swap reports the evicted pointer
-/// as 0, which must not be freed.
-#[unsafe(no_mangle)]
-pub fn toy_free_evicted(ptr: ToyPtr) {
-    if ptr != 0 {
-        toy_free(ptr as *mut c_void);
-    }
-}
-/// Null-safe toy_deep_free_arr for swap-evicted nested arrays.
-#[unsafe(no_mangle)]
-pub fn toy_deep_free_arr_evicted(ptr: ToyPtr) {
-    if ptr != 0 {
-        toy_deep_free_arr(ptr);
     }
 }
 

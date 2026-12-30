@@ -1805,7 +1805,7 @@ fn test_ctla_bug_56(){
     // Moving an element between two param arrays and back leaks it. The transfer of ownership is
     // two non-atomic halves: the owned write ACQUIRES, and a spliced toy_arr_disown(src, elem)
     // RELEASES. After the first move BOTH arrays' slots point at the element, so the write back
-    // hits arr_swap_impl's self-write-back case (old == value), which preserves the destination
+    // hits arr_write_impl's self-write-back case (old == value), which preserves the destination
     // slot's prior ownership -- already cleared by the first disown -- instead of acquiring. The
     // release half still runs, so ownership is destroyed rather than transferred and the element
     // leaks.
@@ -1936,4 +1936,102 @@ fn test_ctla_bug_57(){
         "ctla_bug_57c"
     );
     assert!(!output3.contains("FAIL_TEST"));
+}
+#[test]
+fn test_ctla_owned_overwrite_frees_evicted_in_runtime() {
+    compile_code_aot!(
+        output,
+        r#"
+            struct s1 {
+                f1: str
+            }
+            fn func1(p1: str[]): void {
+                p1[0] = "e";
+            }
+            let v1: str[] = ["a", "b"];
+            v1[0] = "c";
+            let v2: int = 0;
+            while v2 < 3 {
+                v1[1] = "d";
+                v2 = v2 + 1;
+            }
+            func1(v1);
+            let v3: int[][] = [[1], [2]];
+            v3[0] = [3];
+            let v4: s1[] = [s1{f1: "x"}];
+            v4[0] = s1{f1: "y"};
+            println(v1[0]);
+            println(v1[1]);
+            println(v3[0][0]);
+            println(v4[0].f1);
+        "#,
+        "ctla_owned_overwrite_frees_evicted_in_runtime"
+    );
+    assert!(!output.contains("FAIL_TEST"));
+    assert!(output.lines().any(|l| l == "e"));
+    assert!(output.lines().any(|l| l == "d"));
+    assert!(output.lines().any(|l| l == "3"));
+    assert!(output.lines().any(|l| l == "y"));
+}
+#[test]
+fn test_ctla_overwrite_slot_after_read() {
+    compile_code_aot!(
+        output,
+        r#"
+            let v1: str[] = ["a", "b"];
+            let v2: str = v1[0];
+            v1[0] = "c";
+            println(v2);
+        "#,
+        "ctla_overwrite_slot_after_read"
+    );
+    assert!(!output.contains("FAIL_TEST"));
+    assert!(output.lines().any(|l| l == "a"));
+}
+#[test]
+fn test_ctla_struct_arr_overwrite_in_callee() {
+    compile_code_aot!(
+        output,
+        r#"
+            struct s1 { f1: str }
+            fn func1(p1: s1[]): void { p1[0] = s1{f1: "c"}; }
+            let v1: s1[] = [s1{f1: "a"}, s1{f1: "b"}];
+            func1(v1);
+            println(v1[0].f1);
+        "#,
+        "ctla_struct_arr_overwrite_in_callee"
+    );
+    assert!(!output.contains("FAIL_TEST"));
+    assert!(output.lines().any(|l| l == "c"));
+}
+#[test]
+fn test_ctla_evicted_element_outlives_overwrite() {
+    compile_code_aot!(
+        output,
+        r#"
+            fn func1(p1: str[]): void { p1[0] = "c"; }
+            fn func2(): str {
+                let v1: str[] = ["d", "e"];
+                let v2: str = v1[0];
+                v1[0] = "f";
+                return v2;
+            }
+            let v3: str[] = ["a", "b"];
+            let v4: str = v3[0];
+            if len(v3) == 2 { v3[0] = "g"; }
+            println(v4);
+            let v5: str = v3[1];
+            v3[1] = v3[0];
+            v3[0] = v5;
+            println(v3[0]);
+            println(v3[1]);
+            func1(v3);
+            println(v5);
+            println(func2());
+        "#,
+        "ctla_evicted_element_outlives_overwrite"
+    );
+    assert!(!output.contains("FAIL_TEST"));
+    let lines: Vec<&str> = output.lines().map(|l| l.trim()).collect();
+    assert!(lines.starts_with(&["a", "b", "g", "b", "d"]), "{}", output);
 }

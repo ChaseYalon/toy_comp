@@ -35,7 +35,7 @@ export fn core_count(): int {
     return toy_sys_get_core_count();
 }
 export fn version(): str{
-    return "0.0.3";
+    return "0.0.4";
 }
 export fn version_info(): str{
     //status, version, name

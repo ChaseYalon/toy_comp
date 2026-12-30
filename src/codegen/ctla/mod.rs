@@ -455,8 +455,6 @@ impl CTLA {
                 | "toy_free_arr"
                 | "toy_deep_free_arr"
                 | "toy_free_struct"
-                | "toy_free_evicted"
-                | "toy_deep_free_arr_evicted"
         )
     }
 
@@ -515,9 +513,9 @@ impl CTLA {
     }
 
     /// True when this allocation (or one of its same-function aliases) is stored into an array as
-    /// the element argument of a `toy_arr_swap` / `toy_write_to_arr` call. Such values are owned by
-    /// the array and reclaimed via the array's deep-free (survivors) or the swap-eviction free
-    /// (overwritten elements) — never by a per-element free, which would double-free.
+    /// the element argument of a `toy_write_to_arr` call. Such values are owned by the array and
+    /// reclaimed via the array's deep-free (survivors) or the runtime's eviction free (overwritten
+    /// elements) — never by a per-element free, which would double-free.
     fn allocation_written_into_array(&self, alloc: &HeapAllocation) -> bool {
         let builder = self.builder.borrow();
         let Some(func) = builder.funcs.iter().find(|f| *f.name == *alloc.function) else {
@@ -535,12 +533,14 @@ impl CTLA {
                 value_ids.insert(*v);
             }
         }
+        // A struct's fields alias it, but only the struct itself is an element of a struct array.
+        let is_struct = self.alloc_type_to_free_func(alloc) == "toy_free_struct";
         // Only structurally reachable writes can place the value into the array. Conditionally
         // executed writes are NOT filtered here (we never predict a branch) — they are handled by
         // the dominance borrow, which leaves such a value its own free.
         let reachable = self.reachable_blocks(func);
-        // Direct writes: the value is the elem arg of a toy_arr_swap / toy_write_to_arr in this
-        // function (e.g. `arr[i] = x` or an array literal).
+        // Direct writes: the value is the elem arg of a toy_write_to_arr in this function
+        // (e.g. `arr[i] = x` or an array literal).
         let direct = func
             .body
             .iter()
@@ -548,18 +548,19 @@ impl CTLA {
             .flat_map(|b| b.ins.iter())
             .any(|ins| {
             if let TIR::CallExternFunction(_, name, params, _, _, _) = ins {
-                if name.as_ref() != "toy_arr_swap" && name.as_ref() != "toy_write_to_arr" {
+                if name.as_ref() != "toy_write_to_arr" {
                     return false;
                 }
                 if !params.get(1).is_some_and(|p| value_ids.contains(&p.val)) {
                     return false;
                 }
-                // Only str / nested-array elements are array-owned under the swap+deep-free model.
-                // Bare struct elements (code 8) keep their per-element toy_free_struct.
+                // str / nested-array / struct (code 8) elements are array-owned under the
+                // eviction+deep-free model.
                 let code = params
                     .get(3)
                     .and_then(|p| self.resolve_iconst(&alloc.function, p.val));
                 matches!(code, Some(0) | Some(4) | Some(5) | Some(6) | Some(7))
+                    || (is_struct && code == Some(8))
             } else {
                 false
             }
@@ -603,6 +604,7 @@ impl CTLA {
                 .get(1)
                 .and_then(|p| self.resolve_iconst(&alloc.function, p.val));
             matches!(code, Some(0) | Some(4) | Some(5) | Some(6) | Some(7))
+                || (is_struct && code == Some(8))
         })
     }
 
@@ -631,7 +633,7 @@ impl CTLA {
         let mut dest_arrays: HashSet<ValueId> = HashSet::new();
         for ins in func.body.iter().flat_map(|b| b.ins.iter()) {
             if let TIR::CallExternFunction(_, name, params, _, _, _) = ins {
-                if (name.as_ref() == "toy_write_to_arr" || name.as_ref() == "toy_arr_swap")
+                if name.as_ref() == "toy_write_to_arr"
                     && params.get(1).is_some_and(|p| value_ids.contains(&p.val))
                 {
                     if let Some(arr) = params.first() {
@@ -655,11 +657,9 @@ impl CTLA {
             return false;
         }
         // Reader callees: any call that reads an element out of its array argument (the builtin
-        // read, swaps, and wrappers with an encapsulated-parameters summary, e.g. fuzz.read_rand).
+        // read, and wrappers with an encapsulated-parameters summary, e.g. fuzz.read_rand).
         let mut elem_read: HashMap<String, Vec<usize>> = HashMap::new();
         elem_read.insert("toy_read_from_arr".to_string(), vec![0]);
-        elem_read.insert("toy_arr_swap".to_string(), vec![0]);
-        elem_read.insert("toy_arr_swap_borrowed".to_string(), vec![0]);
         for cfg_f in &self.cfg_functions {
             if !cfg_f.parameter_encapsulates.is_empty() {
                 elem_read.insert(
@@ -797,7 +797,7 @@ impl CTLA {
         let managed_builtin = self.is_array_allocation_call_name(src_name)
             || matches!(
                 src_name,
-                "toy_arr_concat" | "toy_arr_swap" | "toy_arr_swap_borrowed" | "toy_read_from_arr"
+                "toy_arr_concat" | "toy_read_from_arr"
             );
         if managed_builtin {
             return false;
@@ -830,6 +830,20 @@ impl CTLA {
             if *f == *alloc.function {
                 value_ids.insert(*v);
             }
+        }
+        // Two slots encapsulate it, so neither can be its sole owner.
+        let owned_slot_writes = func
+            .body
+            .iter()
+            .flat_map(|b| b.ins.iter())
+            .filter(|ins| {
+                matches!(ins, TIR::CallExternFunction(_, name, params, _, _, _)
+                    if name.as_str() == "toy_write_to_arr"
+                        && params.get(1).is_some_and(|p| value_ids.contains(&p.val)))
+            })
+            .count();
+        if owned_slot_writes > 1 {
+            return true;
         }
         // Functions that write an elem param into an array param (wrappers like fuzz.write_arr),
         // keyed by name -> the elem param positions. Sourced from local CFG summaries and external
@@ -891,13 +905,16 @@ impl CTLA {
                         name.as_str(),
                         "toy_write_to_arr"
                             | "toy_write_to_arr_borrowed"
-                            | "toy_arr_swap"
-                            | "toy_arr_swap_borrowed"
                             | "toy_read_from_arr"
                             | "toy_arrlen"
                             | "toy_arr_concat"
                     ) && (params.get(0).is_some_and(|p| value_ids.contains(&p.val))
                         || params.get(1).is_some_and(|p| value_ids.contains(&p.val))) =>
+                {
+                    Some(*id)
+                }
+                TIR::CallExternFunction(id, name, _, _, _, _)
+                    if Self::is_struct_ownership_call(name.as_str()) =>
                 {
                     Some(*id)
                 }
@@ -974,7 +991,6 @@ impl CTLA {
                     "toy_write_to_arr" => {
                         *name = Box::new("toy_write_to_arr_borrowed".to_string())
                     }
-                    "toy_arr_swap" => *name = Box::new("toy_arr_swap_borrowed".to_string()),
                     _ => {}
                 }
             }
@@ -1030,7 +1046,6 @@ impl CTLA {
                         "toy_write_to_arr" => {
                             *name = Box::new("toy_write_to_arr_borrowed".to_string())
                         }
-                        "toy_arr_swap" => *name = Box::new("toy_arr_swap_borrowed".to_string()),
                         _ => {}
                     }
                 }
@@ -1071,7 +1086,7 @@ impl CTLA {
                     let TIR::CallExternFunction(id, name, params, _, _, _) = ins else {
                         continue;
                     };
-                    if name.as_ref() != "toy_write_to_arr" && name.as_ref() != "toy_arr_swap" {
+                    if name.as_ref() != "toy_write_to_arr" {
                         continue;
                     }
                     // element being stored was read out of a struct field
@@ -1106,7 +1121,6 @@ impl CTLA {
                         "toy_write_to_arr" => {
                             *name = Box::new("toy_write_to_arr_borrowed".to_string())
                         }
-                        "toy_arr_swap" => *name = Box::new("toy_arr_swap_borrowed".to_string()),
                         _ => {}
                     }
                 }
@@ -1152,7 +1166,7 @@ impl CTLA {
                     let TIR::CallExternFunction(id, name, params, _, _, _) = ins else {
                         continue;
                     };
-                    if name.as_ref() != "toy_write_to_arr" && name.as_ref() != "toy_arr_swap" {
+                    if name.as_ref() != "toy_write_to_arr" {
                         continue;
                     }
                     // element being stored is a parameter
@@ -1192,7 +1206,6 @@ impl CTLA {
                         "toy_write_to_arr" => {
                             *name = Box::new("toy_write_to_arr_borrowed".to_string())
                         }
-                        "toy_arr_swap" => *name = Box::new("toy_arr_swap_borrowed".to_string()),
                         _ => {}
                     }
                 }
@@ -1244,8 +1257,6 @@ impl CTLA {
                             name.as_ref().as_str(),
                             "toy_write_to_arr"
                                 | "toy_write_to_arr_borrowed"
-                                | "toy_arr_swap"
-                                | "toy_arr_swap_borrowed"
                         ) =>
                     {
                         if let (Some(container), Some(elem)) = (args.first(), args.get(1)) {
@@ -1327,8 +1338,6 @@ impl CTLA {
                 name,
                 "toy_write_to_arr"
                     | "toy_write_to_arr_borrowed"
-                    | "toy_arr_swap"
-                    | "toy_arr_swap_borrowed"
                     | "toy_read_from_arr"
             )
     }
@@ -1531,7 +1540,7 @@ impl CTLA {
                         // array's deep-free reclaims it twice. This holds even when the destination is
                         // a parameter or returned array (it already owns the element), so route
                         // regardless. The dynamic-index `w == r` sub-case is resolved in
-                        // `arr_swap_impl` (self-same-slot ownership preservation), which is why
+                        // `arr_write_impl` (self-same-slot ownership preservation), which is why
                         // borrowing here cannot leak.
                         if dest.val == src_arr {
                             return true;
@@ -1800,7 +1809,7 @@ impl CTLA {
                     };
                     // Only writes still on the OWNED builtin transfer ownership; the borrow pass has
                     // already rebranded the non-escaping ones to `_borrowed`.
-                    if name.as_ref() != "toy_write_to_arr" && name.as_ref() != "toy_arr_swap" {
+                    if name.as_ref() != "toy_write_to_arr" {
                         continue;
                     }
                     let Some((struct_val, field_idx)) =
@@ -1868,7 +1877,6 @@ impl CTLA {
                         "toy_write_to_arr" => {
                             *name = Box::new("toy_write_to_arr_borrowed".to_string())
                         }
-                        "toy_arr_swap" => *name = Box::new("toy_arr_swap_borrowed".to_string()),
                         _ => {}
                     }
                 }
@@ -1939,8 +1947,7 @@ impl CTLA {
                 match ins {
                     // Direct write: `arr[i] = v` / array literal element.
                     TIR::CallExternFunction(_, name, args, _, _, _)
-                        if name.as_ref() == "toy_write_to_arr"
-                            || name.as_ref() == "toy_arr_swap" =>
+                        if name.as_ref() == "toy_write_to_arr" =>
                     {
                         let Some(elem) = args.get(1) else { continue };
                         let Some(dest) = args.first() else { continue };
@@ -2287,8 +2294,7 @@ impl CTLA {
                             // Array write: the destination (`args[0]`) borrows the array; being
                             // STORED as an element (`args[1..]`) escapes iff that destination array
                             // itself escapes.
-                            "toy_write_to_arr" | "toy_write_to_arr_borrowed" | "toy_arr_swap"
-                            | "toy_arr_swap_borrowed" => {
+                            "toy_write_to_arr" | "toy_write_to_arr_borrowed" => {
                                 if args.iter().skip(1).any(|a| a.val == val) {
                                     if let Some(arr) = args.first() {
                                         if self.value_escapes_function(func, arr.val, visiting) {
@@ -2411,7 +2417,6 @@ impl CTLA {
         // borrowed write (the destination only references the element) leaves ownership with the
         // source, so it must not drive Pattern 1/2 here — exclude the `_borrowed` variants.
         let mut enc_pairs: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-        enc_pairs.insert("toy_arr_swap".to_string(), vec![(0, 1)]);
         enc_pairs.insert("toy_write_to_arr".to_string(), vec![(0, 1)]);
         // callee_name -> params whose array element is read out and returned. An element read
         // out of an array is encapsulated by that array (not an alias of it), so this uses the
@@ -2586,7 +2591,6 @@ impl CTLA {
         elem_read.insert("toy_read_from_arr".to_string(), vec![0]);
         let mut enc_pairs: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         enc_pairs.insert("toy_write_to_arr_borrowed".to_string(), vec![(0, 1)]);
-        enc_pairs.insert("toy_arr_swap_borrowed".to_string(), vec![(0, 1)]);
         for cfg_f in &self.cfg_functions {
             if !cfg_f.parameter_encapsulates.is_empty() {
                 elem_read.insert(
@@ -2661,8 +2665,6 @@ impl CTLA {
         let mut enc_pairs: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         enc_pairs.insert("toy_write_to_arr".to_string(), vec![(0, 1)]);
         enc_pairs.insert("toy_write_to_arr_borrowed".to_string(), vec![(0, 1)]);
-        enc_pairs.insert("toy_arr_swap".to_string(), vec![(0, 1)]);
-        enc_pairs.insert("toy_arr_swap_borrowed".to_string(), vec![(0, 1)]);
         for cfg_f in &self.cfg_functions {
             if !cfg_f.param_encapsulates_pairs.is_empty() {
                 enc_pairs.insert(
@@ -2774,7 +2776,7 @@ impl CTLA {
 
         // A value stored into a parameter array (side-effect escape) is owned by the caller's
         // array, which escapes this function. By invariant 1 it must not be freed here; its
-        // reclamation rides on the swap-evicted value (toy_arr_swap return) or the array's
+        // reclamation rides on the runtime's eviction free (on overwrite) or the array's
         // deep-free at its owner.
         if self.allocation_encapsulated_by_param(alloc) {
             return EscapeType::EscapesFunction;
@@ -3054,7 +3056,6 @@ impl CTLA {
             }
             let insertion_idx = if free_func == "toy_free_arr"
                 || free_func == "toy_deep_free_arr"
-                || free_func == "toy_deep_free_arr_evicted"
             {
                 func.body
                     .iter()
@@ -3108,7 +3109,6 @@ impl CTLA {
             let insertion_idx =
                 if free_func == "toy_free_arr"
                     || free_func == "toy_deep_free_arr"
-                    || free_func == "toy_deep_free_arr_evicted"
                 {
                     block.ins.len().saturating_sub(1)
                 } else {
@@ -3194,7 +3194,7 @@ impl CTLA {
 
     /// Returns the instruction at the given function, block, and value, note the inputs are id's NOT indexes
     /// Resolves the constant value of an `IConst` SSA value within a function (used to decode the
-    /// element-type code carried by a `toy_arr_swap` call).
+    /// element-type code carried by a `toy_write_to_arr` call).
     fn resolve_iconst(&self, function_name: &str, value_id: ValueId) -> Option<i64> {
         self.builder
             .borrow()
@@ -3665,21 +3665,6 @@ impl CTLA {
 
         match alloc_ins {
             TIR::CallExternFunction(_, f_box, params, _, ret_type, _) => {
-                // A toy_arr_swap result is an evicted array element; its free variant is decided by
-                // the element-type code injected as the 4th arg (str=0, struct=8, nested-array=4..7).
-                if f_box.as_ref() == "toy_arr_swap" || f_box.as_ref() == "toy_arr_swap_borrowed" {
-                    // The evicted value may be reported as 0 (self-write-back or borrowed slot), so
-                    // use the null-safe evicted free variants.
-                    let code = params
-                        .get(3)
-                        .and_then(|p| self.resolve_iconst(&alloc.function, p.val));
-                    return match code {
-                        Some(4) | Some(5) | Some(6) | Some(7) => {
-                            "toy_deep_free_arr_evicted".to_string()
-                        }
-                        _ => "toy_free_evicted".to_string(),
-                    };
-                }
                 //that argv thing is hacky but I dont know how to say under the hood it calls toy_malloc_arr
                 if self.is_array_allocation_call_name(f_box.as_ref()) {
                     // The array owns its elements: deep-free reclaims any still-live slot contents
@@ -3694,7 +3679,7 @@ impl CTLA {
                     };
                     let heap_elem = matches!(
                         elem_code,
-                        Some(0) | Some(4) | Some(5) | Some(6) | Some(7)
+                        Some(0) | Some(4) | Some(5) | Some(6) | Some(7) | Some(8)
                     );
                     // Deep-free reclaims survivors for heap-element arrays — but only when the array
                     // uniquely owns its elements. If an element escapes to a parameter (shared with
@@ -3850,7 +3835,7 @@ impl CTLA {
             .find(|f| f.func.name == func.name)
             .unwrap();
         // A value stored into a parameter array is owned by the caller's array (invariant 1);
-        // do not free it here. The swap-evicted value carries reclamation instead.
+        // do not free it here. The runtime's eviction free carries reclamation instead.
         if self.allocation_encapsulated_by_param(&alloc) {
             return;
         }
@@ -3867,7 +3852,7 @@ impl CTLA {
             return;
         }
         // A value stored into a local array is owned by that array: it is reclaimed by the array's
-        // deep-free (if it survives) or by the swap-eviction free (if overwritten), never by a
+        // deep-free (if it survives) or by the runtime's eviction free (if overwritten), never by a
         // per-element free — which would double-free. Exceptions where the array only borrows it
         // (mark its writes borrowed, free it via its own site): the value also has an independent
         // use (it outlives the array slot, e.g. a named local read after the write), or every
@@ -3986,8 +3971,6 @@ impl CTLA {
                             name.as_str(),
                             "toy_write_to_arr"
                                 | "toy_write_to_arr_borrowed"
-                                | "toy_arr_swap"
-                                | "toy_arr_swap_borrowed"
                         ) && wp.len() >= 2
                         {
                             let arr_idx = cfg_f.func.params.iter().position(|p| p.val == wp[0].val);
@@ -4178,7 +4161,6 @@ impl CTLA {
         let free_sort_rank = |free_name: &str| {
             if free_name == "toy_free_arr"
                 || free_name == "toy_deep_free_arr"
-                || free_name == "toy_deep_free_arr_evicted"
             {
                 1usize
             } else {
