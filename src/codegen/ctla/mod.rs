@@ -1985,6 +1985,220 @@ impl CTLA {
         false
     }
 
+    fn allocation_read_out_and_used_later(&self, alloc: &HeapAllocation) -> bool {
+        let builder = self.builder.borrow();
+        let Some(func) = builder.funcs.iter().find(|f| *f.name == *alloc.function) else {
+            return false;
+        };
+        let Some(cfg_func) = self.cfg_functions.iter().find(|f| f.func.name == func.name) else {
+            return false;
+        };
+        let arrays: HashSet<ValueId> = alloc
+            .encapsulators
+            .iter()
+            .filter(|(f, _, _)| *f == *alloc.function)
+            .map(|(_, _, v)| *v)
+            .collect();
+        let held = self.values_read_out_of(func, &arrays);
+        if held.is_empty()
+            || self.stored_through_wrapper(func, alloc)
+            || self.any_value_changes_owner(func, &held)
+            || !self.uses_end_before_scope_of(func, cfg_func, alloc.block, &arrays)
+            || self.allocation_escapes(alloc) != EscapeType::DoesNotEscape
+        {
+            return false;
+        }
+        held.iter()
+            .any(|v| self.used_after_possible_write(func, cfg_func, *v, &held))
+    }
+
+    /// Values read out of `arrays`, everything read out of or merged from those values, and structs
+    /// holding them.
+    fn values_read_out_of(&self, func: &Function, arrays: &HashSet<ValueId>) -> HashSet<ValueId> {
+        let mut held: HashSet<ValueId> = HashSet::new();
+        loop {
+            let before = held.len();
+            for ins in func.body.iter().flat_map(|b| b.ins.iter()) {
+                match ins {
+                    TIR::CallExternFunction(id, name, args, _, _, _)
+                        if name.as_str() == "toy_malloc_struct" =>
+                    {
+                        if args.iter().any(|a| held.contains(&a.val)) {
+                            held.insert(*id);
+                        }
+                    }
+                    TIR::CallExternFunction(id, _, args, _, _, _)
+                    | TIR::CallLocalFunction(id, _, args, _, _) => {
+                        if self.value_is_array_element_read(func, *id)
+                            && args
+                                .iter()
+                                .any(|a| arrays.contains(&a.val) || held.contains(&a.val))
+                        {
+                            held.insert(*id);
+                        }
+                    }
+                    TIR::Phi(_, _, _)
+                    | TIR::ReadStructLiteral(_, _, _)
+                    | TIR::CreateStructLiteral(_, _, _) => {
+                        if self.instruction_uses_any_value(ins, &held) {
+                            held.insert(ins.get_id());
+                        }
+                    }
+                    TIR::WriteStructLiteral(_, s, _, v) if held.contains(&v.val) => {
+                        held.insert(s.val);
+                    }
+                    _ => {}
+                }
+            }
+            if held.len() == before {
+                return held;
+            }
+        }
+    }
+
+    /// `mark_array_writes_borrowed` only rebrands direct writes, so a value stored through a wrapper
+    /// (e.g. fuzz.write_arr) would stay owned by its slot.
+    fn stored_through_wrapper(&self, func: &Function, alloc: &HeapAllocation) -> bool {
+        let wrapper_pairs = self.encapsulating_wrapper_pairs();
+        let values = self.allocation_protected_values_in_function(alloc, func.name.as_ref());
+        func.body.iter().flat_map(|b| b.ins.iter()).any(|ins| {
+            let (TIR::CallExternFunction(_, name, args, _, _, _)
+            | TIR::CallLocalFunction(_, name, args, _, _)) = ins
+            else {
+                return false;
+            };
+            wrapper_pairs.get(name.as_str()).is_some_and(|pairs| {
+                pairs
+                    .iter()
+                    .any(|(_, e)| args.get(*e).is_some_and(|a| values.contains(&a.val)))
+            })
+        })
+    }
+
+    /// True when one of `values` is returned, disowned by its array, or stored in a container that
+    /// leaves the function. Whoever receives it frees it.
+    fn any_value_changes_owner(&self, func: &Function, values: &HashSet<ValueId>) -> bool {
+        let mut escaping: HashSet<ValueId> = func.params.iter().map(|p| p.val).collect();
+        for block in &func.body {
+            if let Some(TIR::Ret(_, v)) = block.ins.last() {
+                if v.ty.is_some() {
+                    escaping.insert(v.val);
+                }
+            }
+        }
+        if values.iter().any(|v| escaping.contains(v)) {
+            return true;
+        }
+        func.body.iter().flat_map(|b| b.ins.iter()).any(|ins| match ins {
+            TIR::CallExternFunction(_, name, args, _, _, _) => {
+                let takes_element = args.get(1).is_some_and(|a| values.contains(&a.val));
+                match name.as_str() {
+                    "toy_arr_disown" => takes_element,
+                    "toy_write_to_arr" | "toy_write_to_arr_borrowed" => {
+                        takes_element && args.first().is_some_and(|a| escaping.contains(&a.val))
+                    }
+                    _ => false,
+                }
+            }
+            TIR::WriteStructLiteral(_, s, _, v) => {
+                values.contains(&v.val) && escaping.contains(&s.val)
+            }
+            _ => false,
+        })
+    }
+
+    /// True when no use of `values` can run after the scope of `origin` ends, where a value created
+    /// in `origin` is freed.
+    fn uses_end_before_scope_of(
+        &self,
+        func: &Function,
+        cfg_func: &CFGFunction,
+        origin: BlockId,
+        values: &HashSet<ValueId>,
+    ) -> bool {
+        let dominated = self.blocks_dominated_by(cfg_func, origin);
+        let made_in_origin = |v: &ValueId| {
+            func.body
+                .iter()
+                .any(|b| b.id == origin && b.ins.iter().any(|i| i.get_id() == *v))
+        };
+        if self.blocks_in_any_loop(cfg_func).contains(&origin)
+            && !values.iter().all(made_in_origin)
+        {
+            return false;
+        }
+        let mut reachable: HashSet<BlockId> = HashSet::new();
+        let mut queue: VecDeque<BlockId> = VecDeque::from([origin]);
+        while let Some(id) = queue.pop_front() {
+            if !reachable.insert(id) {
+                continue;
+            }
+            if let Some(block) = cfg_func.cfg_blocks.iter().find(|b| b.block == id) {
+                queue.extend(block.possible_output_blocks.iter().copied());
+            }
+        }
+        func.body
+            .iter()
+            .filter(|b| reachable.contains(&b.id) && !dominated.contains(&b.id))
+            .flat_map(|b| b.ins.iter())
+            .all(|ins| !self.instruction_uses_any_value(ins, values))
+    }
+
+    /// True when some path from the definition of `read` passes a call that may write to an array
+    /// and then uses one of `held`. Storing `read` in a slot counts: the slot outlives the read.
+    fn used_after_possible_write(
+        &self,
+        func: &Function,
+        cfg_func: &CFGFunction,
+        read: ValueId,
+        held: &HashSet<ValueId>,
+    ) -> bool {
+        let is_write = |ins: &TIR| match ins {
+            TIR::CallExternFunction(_, name, _, _, _, _) => {
+                name.starts_with("toy_write_to_arr") || !name.starts_with("toy_")
+            }
+            TIR::CallLocalFunction(_, _, _, _, _) | TIR::CallFuncPtr(_, _, _, _, _) => true,
+            _ => false,
+        };
+        let Some((block, idx)) = func.body.iter().find_map(|b| {
+            b.ins
+                .iter()
+                .position(|i| i.get_id() == read)
+                .map(|idx| (b.id, idx))
+        }) else {
+            return false;
+        };
+        let mut visited: HashSet<(BlockId, bool)> = HashSet::new();
+        let mut queue: VecDeque<(BlockId, usize, bool)> = VecDeque::from([(block, idx + 1, false)]);
+        while let Some((id, start, mut written)) = queue.pop_front() {
+            let Some(body) = func.body.iter().find(|b| b.id == id) else {
+                continue;
+            };
+            let mut redefined = false;
+            for ins in body.ins.iter().skip(start) {
+                if ins.get_id() == read {
+                    redefined = true;
+                    break;
+                }
+                written |= is_write(ins);
+                if written && self.instruction_uses_any_value(ins, held) {
+                    return true;
+                }
+            }
+            if redefined {
+                continue;
+            }
+            if let Some(cfg_block) = cfg_func.cfg_blocks.iter().find(|b| b.block == id) {
+                for next in &cfg_block.possible_output_blocks {
+                    if visited.insert((*next, written)) {
+                        queue.push_back((*next, 0, written));
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// True when this allocation is an owned heap field of a struct (either an initial field of a
     /// struct literal or a value written into a field via `p.f = x`). Such a value is reclaimed by
     /// the struct's eviction free (when the field is overwritten) and its owned-field deep-free (the
@@ -3861,6 +4075,7 @@ impl CTLA {
             if self.allocation_used_outside_array(&alloc)
                 || self.written_only_into_shallow_freed_arrays(&alloc)
                 || self.array_write_dominated_by_def(&alloc)
+                || self.allocation_read_out_and_used_later(&alloc)
             {
                 self.mark_array_writes_borrowed(&alloc);
             } else {
@@ -3935,6 +4150,7 @@ impl CTLA {
                 if self.allocation_used_outside_array(&owned_alloc)
                     || self.written_only_into_shallow_freed_arrays(&owned_alloc)
                     || self.array_write_dominated_by_def(&owned_alloc)
+                    || self.allocation_read_out_and_used_later(&owned_alloc)
                 {
                     self.mark_array_writes_borrowed(&owned_alloc);
                 } else {

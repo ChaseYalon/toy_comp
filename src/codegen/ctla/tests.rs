@@ -2035,3 +2035,166 @@ fn test_ctla_evicted_element_outlives_overwrite() {
     let lines: Vec<&str> = output.lines().map(|l| l.trim()).collect();
     assert!(lines.starts_with(&["a", "b", "g", "b", "d"]), "{}", output);
 }
+#[test]
+fn test_ctla_read_outlives_runtime_index_overwrite() {
+    compile_code_aot!(
+        output,
+        r#"
+            fn func1(p1: int): int { return p1 % 2; }
+            let i: int = func1(4);
+            let j: int = func1(3);
+            let v1: str[] = ["a", "b"];
+            let v2: str = v1[i];
+            let v3: str = v1[i];
+            v1[i] = "c";
+            println(v2);
+            println(v3);
+            println(v1[0]);
+            let v4: str[] = ["d", "e"];
+            let v5: str = v4[j];
+            v4[i] = "f";
+            println(v5);
+            println(v4[0]);
+            println(v4[1]);
+        "#,
+        "ctla_read_outlives_runtime_index_overwrite"
+    );
+    assert!(!output.contains("FAIL_TEST"));
+    let lines: Vec<&str> = output.lines().map(|l| l.trim()).collect();
+    assert!(lines.starts_with(&["a", "a", "c", "e", "f", "e"]), "{}", output);
+}
+#[test]
+fn test_ctla_read_outlives_overwrite_in_other_block() {
+    compile_code_aot!(
+        output,
+        r#"
+            fn func1(p1: str[]): void { p1[0] = "g"; }
+            let v1: str[] = ["a", "b"];
+            let v2: str = v1[0];
+            if len(v1) == 2 { v1[0] = "c"; }
+            println(v2);
+            let v3: str[] = ["d", "e"];
+            let v4: str = v3[0];
+            let v5: int = 0;
+            while v5 < 3 {
+                v3[0] = "f";
+                v5 = v5 + 1;
+            }
+            println(v4);
+            let v6: str[] = ["h", "i"];
+            let v7: str = v6[0];
+            func1(v6);
+            if v5 == 3 { println(v7); }
+            println(v6[0]);
+        "#,
+        "ctla_read_outlives_overwrite_in_other_block"
+    );
+    assert!(!output.contains("FAIL_TEST"));
+    let lines: Vec<&str> = output.lines().map(|l| l.trim()).collect();
+    assert!(lines.starts_with(&["a", "d", "h", "g"]), "{}", output);
+}
+#[test]
+fn test_ctla_read_outlives_swap() {
+    compile_code_aot!(
+        output,
+        r#"
+            let v1: str[] = ["a", "b"];
+            let v2: str = v1[0];
+            v1[0] = v1[1];
+            v1[1] = v2;
+            println(v1[0]);
+            println(v1[1]);
+        "#,
+        "ctla_read_outlives_swap"
+    );
+    assert!(!output.contains("FAIL_TEST"));
+    let lines: Vec<&str> = output.lines().map(|l| l.trim()).collect();
+    assert!(lines.starts_with(&["b", "a"]), "{}", output);
+}
+#[test]
+fn test_ctla_read_outlives_nested_overwrite() {
+    compile_code_aot!(
+        output,
+        r#"
+            struct s1 { f1: str }
+            let v1: str[][] = [["a"], ["b"]];
+            let v2: str[] = v1[0];
+            v1[0] = ["c"];
+            println(v2[0]);
+            let v3: str[][] = [["d"], ["e"]];
+            let v4: str = v3[0][0];
+            v3[0] = ["f"];
+            println(v4);
+            let v5: s1[] = [s1{f1: "g"}, s1{f1: "h"}];
+            let v6: s1 = v5[0];
+            v5[0] = s1{f1: "i"};
+            println(v6.f1);
+            println(v5[0].f1);
+        "#,
+        "ctla_read_outlives_nested_overwrite"
+    );
+    assert!(!output.contains("FAIL_TEST"));
+    let lines: Vec<&str> = output.lines().map(|l| l.trim()).collect();
+    assert!(lines.starts_with(&["a", "d", "g", "i"]), "{}", output);
+}
+#[test]
+fn test_ctla_read_in_struct_outlives_overwrite() {
+    compile_code_aot!(
+        output,
+        r#"
+            struct s1 { f1: str }
+            let v1: str[] = ["a", "b"];
+            let v2: s1 = s1{f1: v1[0]};
+            v1[0] = "c";
+            println(v2.f1);
+            let v3: str[] = ["d", "e"];
+            let v4: s1 = s1{f1: "x"};
+            v4.f1 = v3[0];
+            v3[0] = "f";
+            println(v4.f1);
+        "#,
+        "ctla_read_in_struct_outlives_overwrite"
+    );
+    assert!(!output.contains("FAIL_TEST"));
+    let lines: Vec<&str> = output.lines().map(|l| l.trim()).collect();
+    assert!(lines.starts_with(&["a", "d"]), "{}", output);
+}
+#[test]
+fn test_ctla_returned_read_outlives_overwrite() {
+    compile_code_aot!(
+        output,
+        r#"
+            fn func1(): str {
+                let v1: str[] = ["a", "b"];
+                let v2: str = v1[0];
+                v1[0] = "c";
+                return v2;
+            }
+            println(func1());
+        "#,
+        "ctla_returned_read_outlives_overwrite"
+    );
+    assert!(!output.contains("FAIL_TEST"));
+    assert!(output.lines().any(|l| l.trim() == "a"), "{}", output);
+}
+#[test]
+fn test_ctla_read_outlives_overwrite_of_loop_value() {
+    compile_code_aot!(
+        output,
+        r#"
+            let v1: str[] = ["a", "b"];
+            let v2: int = 0;
+            while v2 < 3 {
+                let v3: str = v1[0];
+                v1[0] = "c";
+                println(v3);
+                v2 = v2 + 1;
+            }
+            println(v1[0]);
+        "#,
+        "ctla_read_outlives_overwrite_of_loop_value"
+    );
+    assert!(!output.contains("FAIL_TEST"));
+    let lines: Vec<&str> = output.lines().map(|l| l.trim()).collect();
+    assert!(lines.starts_with(&["a", "c", "c", "c"]), "{}", output);
+}
